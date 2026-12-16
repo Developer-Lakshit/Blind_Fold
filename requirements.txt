@@ -1,0 +1,8 @@
+opencv-python>=4.9.0
+numpy>=1.26.0
+# Optional Python-native backends (if not using llama-server / whisper-cli / piper CLI):
+# faster-whisper>=1.0.0
+# piper-tts>=1.2.0
+# transformers>=4.49.0
+# torch>=2.2.0
+# pillow>=10.0.0

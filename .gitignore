@@ -1,0 +1,41 @@
+# Python / Virtualenv / Caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+
+# IDE & OS
+.vscode/
+.idea/
+*.iml
+.DS_Store
+Thumbs.db
+
+# Downloaded Large Models & Evaluation Datasets
+models/
+eval/data/
+*.gguf
+*.litertlm
+*.onnx
+*.bin
+*.pth
+*.pt
+!android/app/src/main/assets/*.tflite
+
+# Android Gradle & Build Outputs
+android/.gradle/
+android/.kotlin/
+android/.idea/
+android/build/
+android/app/build/
+android/local.properties
+*.apk
+*.aab
+*.ap_
+*.dex
+*.class
+captures/
+.cxx/

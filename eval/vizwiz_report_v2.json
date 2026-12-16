@@ -1,0 +1,16 @@
+{
+  "total": 250,
+  "vqa_accuracy": 0.5933333333333334,
+  "relaxed_accuracy": 0.6253333333333333,
+  "ocr_zero_vision_rate": 0.336,
+  "unanswerable_refusal_rate": 0.7461538461538462,
+  "answerable_false_refusal_rate": 0.4,
+  "mean_latency_ms": 2319.633404811997,
+  "p50_latency_ms": 2085.9445009996307,
+  "p95_latency_ms": 5026.9783711999025,
+  "route_counts": {
+    "route_c_vision": 166,
+    "route_b_ocr_text_only": 65,
+    "refused_low_quality": 19
+  }
+}
