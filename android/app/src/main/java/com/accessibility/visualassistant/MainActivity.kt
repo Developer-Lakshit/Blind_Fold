@@ -713,6 +713,13 @@ class MainActivity : AppCompatActivity(), ComponentCallbacks2 {
                     binding.statusText.text = "Ready (${gemma.activeBackendName} | $lensLabel | WG: $wgTag)"
                     binding.metricsText.text = formatMemoryLine()
                 }
+                if (vlmOk && !isBusy && !isFinishing && !isDestroyed) {
+                    withContext(gemmaBgDispatcher) {
+                        if (!isBusy && !isFinishing && !isDestroyed) {
+                            gemma.warmupInBackground()
+                        }
+                    }
+                }
             } finally {
                 isInitializingGemma = false
             }
@@ -779,7 +786,11 @@ class MainActivity : AppCompatActivity(), ComponentCallbacks2 {
 
                 // Auto-sync camera lens and wait cleanly for the new lens stream so user never has to repeat
                 val intent = IntentRouter.classifyIntent(question)
-                val targetMode = if (intent == UserIntent.TEXT_LABEL) AssistantMode.READ else AssistantMode.NAVIGATE
+                val targetMode = when (intent) {
+                    UserIntent.TEXT_LABEL -> AssistantMode.READ
+                    UserIntent.HANDHELD_OBJECT -> currentMode
+                    UserIntent.NAVIGATION_SCENE -> AssistantMode.NAVIGATE
+                }
                 val capStart = SystemClock.elapsedRealtime()
                 if (targetMode != currentMode) {
                     val preShot = shotDeferred.await()
@@ -922,6 +933,19 @@ class MainActivity : AppCompatActivity(), ComponentCallbacks2 {
                     } else {
                         "Vision model is not loaded. Turn on Walk Guard for live path and moving object alerts."
                     }
+                } else if (intent == UserIntent.HANDHELD_OBJECT) {
+                    routeLabel = "Fast Object ($lensLabel)"
+                    val jpegBytes = FrameProcessor.preprocessToJpeg(bitmap, FrameMode.FAST_OBJECT)
+                    bitmap.recycle()
+                    bitmap = null
+                    binding.statusText.text = "Identifying object..."
+                    val llmStart = SystemClock.elapsedRealtime()
+                    answerText = gemma.inferVisionQa(
+                        jpegBytes = jpegBytes,
+                        question = question,
+                        conciseObject = true,
+                    )
+                    llmMs = SystemClock.elapsedRealtime() - llmStart
                 } else {
                     // NAVIGATE mode: skip OCR, send wide-angle frame directly
                     routeLabel = "Route C ($lensLabel)"

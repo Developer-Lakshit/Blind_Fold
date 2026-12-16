@@ -2,6 +2,7 @@ package com.accessibility.visualassistant.routing
 
 enum class UserIntent {
     TEXT_LABEL,
+    HANDHELD_OBJECT,
     NAVIGATION_SCENE,
 }
 
@@ -56,6 +57,13 @@ object IntentRouter {
         "instruction", "instructions", "warning", "side effect", "summarize",
         "summary", "explain", "meaning", "contain", "contains", "who is",
         "where is it from", "safe to eat", "safe to drink", "safe to take",
+    )
+
+    private val HANDHELD_OBJECT_TERMS = listOf(
+        "holding", "in my hand", "in hand", "my hand", "on my hand",
+        "what is this", "what's this", "whats this", "what is that", "what's that",
+        "this object", "this item", "this thing", "which object", "which item",
+        "identify this", "what object", "what item", "what color", "what colour",
     )
 
     private val NAVIGATION_HAZARD_TERMS = listOf(
@@ -117,16 +125,26 @@ object IntentRouter {
         // Stronger weight when explicitly reading/checking expiry/label
         val strongRead = hasWordMatch(
             lower,
-            listOf("read", "expiry", "expiration", "mfg", "mfd", "best before", "price", "mrp", "written", "ingredient"),
+            listOf(
+                "read", "expiry", "expiration", "mfg", "mfd", "best before", "use by",
+                "date", "price", "mrp", "written", "ingredient", "ingredients", "label",
+                "allergen", "allergy", "dosage", "batch",
+            ),
         )
         val strongNav = hasWordMatch(
             lower,
-            listOf("guide", "path", "walk", "walking", "dead end", "obstacle", "navigate", "which way"),
+            listOf(
+                "guide", "path", "walk", "walking", "dead end", "obstacle", "obstacles",
+                "navigate", "which way", "ahead", "in front", "corridor", "hallway",
+                "stairs", "steps", "crosswalk", "surroundings", "room",
+            ),
         )
+        val strongHandheld = hasWordMatch(lower, HANDHELD_OBJECT_TERMS)
 
         return when {
             strongNav && !strongRead -> UserIntent.NAVIGATION_SCENE
             strongRead && !strongNav -> UserIntent.TEXT_LABEL
+            strongHandheld -> UserIntent.HANDHELD_OBJECT
             textScore > sceneScore -> UserIntent.TEXT_LABEL
             sceneScore > 0 -> UserIntent.NAVIGATION_SCENE
             textScore > 0 -> UserIntent.TEXT_LABEL

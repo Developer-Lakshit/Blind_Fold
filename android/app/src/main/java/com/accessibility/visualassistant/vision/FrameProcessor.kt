@@ -16,6 +16,7 @@ import kotlin.math.sqrt
 
 enum class FrameMode {
     SCENE,
+    FAST_OBJECT,
     READ_TEXT,
 }
 
@@ -31,8 +32,10 @@ data class FrameQuality(
  */
 object FrameProcessor {
 
+    const val FAST_OBJECT_SIZE = 336
     const val SCENE_MAX_SIZE = 448
     const val READ_TEXT_CROP_SIZE = 640
+    private const val FAST_JPEG_QUALITY = 82
     private const val JPEG_QUALITY = 90
 
     fun imageProxyToRotatedBitmap(image: ImageProxy): Bitmap {
@@ -163,14 +166,15 @@ object FrameProcessor {
         source: Bitmap,
         mode: FrameMode,
     ): ByteArray {
-        val processed = if (mode == FrameMode.READ_TEXT) {
-            centerCropRoi(source, READ_TEXT_CROP_SIZE)
-        } else {
-            resizePreservingAspect(source, SCENE_MAX_SIZE)
+        val processed = when (mode) {
+            FrameMode.READ_TEXT -> centerCropRoi(source, READ_TEXT_CROP_SIZE)
+            FrameMode.FAST_OBJECT -> resizePreservingAspect(source, FAST_OBJECT_SIZE)
+            FrameMode.SCENE -> resizePreservingAspect(source, SCENE_MAX_SIZE)
         }
+        val quality = if (mode == FrameMode.FAST_OBJECT) FAST_JPEG_QUALITY else JPEG_QUALITY
 
         return ByteArrayOutputStream().use { out ->
-            processed.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, out)
+            processed.compress(Bitmap.CompressFormat.JPEG, quality, out)
             if (processed !== source) processed.recycle()
             out.toByteArray()
         }

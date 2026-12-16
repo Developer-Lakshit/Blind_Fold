@@ -1,6 +1,7 @@
 package com.accessibility.visualassistant.vlm
 
 import android.content.Context
+import android.graphics.Bitmap
 import com.google.ai.edge.litertlm.Backend
 import com.google.ai.edge.litertlm.Content
 import com.google.ai.edge.litertlm.Contents
@@ -16,6 +17,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 
 data class NavigationResult(
     val hazard: Boolean,
@@ -25,8 +27,8 @@ data class NavigationResult(
 
 /**
  * LiteRT-LM runner for Gemma 4 E2B (gemma-4-E2B-it.litertlm):
- * - Prioritizes GPU_TXT+CPU_VIS (fast GPU decode + reliable CPU vision) with GPU+GPU and CPU-4T fallbacks.
- * - Enables adaptive thinking mode for tricky label/date disambiguation while keeping navigation fast.
+ * - Prioritizes GPU+GPU+MTP for fast multimodal vision encoding with GPU_TXT+CPU_VIS and CPU-4T fallbacks.
+ * - Supports silent background warmup and concise handheld object identification to minimize latency.
  */
 class Gemma4LiteRtEngine(private val context: Context) {
 
@@ -60,6 +62,9 @@ class Gemma4LiteRtEngine(private val context: Context) {
                 "Clearly separate Manufacturing Date (MFG/Mfd) from Expiry/Best Before Date (EXP/Exp) in 1 to 2 short spoken sentences. " +
                 "If not clearly legible, say it is unreadable and suggest tilting the item slightly to reduce glare."
 
+        private const val FAST_OBJECT_SYSTEM_PROMPT =
+            "You are a fast visual assistant for a blind user. Identify what the person is holding or showing in one crisp spoken sentence under 15 words. Plain English, no markdown, no filler."
+
         private const val VISION_QA_SYSTEM_PROMPT =
             "You are a direct spoken visual assistant for a blind user. Speak in plain English with no markdown or filler. " +
                 "Never start with 'The image shows' or 'This image'. Answer clearly in 1 to 2 short spoken sentences based on the photo."
@@ -76,9 +81,9 @@ class Gemma4LiteRtEngine(private val context: Context) {
             releaseLocked()
 
             val candidates = listOf(
+                Triple("GPU+GPU", Backend.GPU(), Backend.GPU()),
                 Triple("GPU_TXT+CPU_VIS", Backend.GPU(), Backend.CPU(numOfThreads = 4)),
                 Triple("CPU-4T", Backend.CPU(numOfThreads = 4), Backend.CPU(numOfThreads = 4)),
-                Triple("GPU+GPU", Backend.GPU(), Backend.GPU()),
             )
 
             for ((label, textBackend, visionBackend) in candidates) {
@@ -95,6 +100,41 @@ class Gemma4LiteRtEngine(private val context: Context) {
             activeBackendName = "failed"
             isLoaded = false
             false
+        }
+    }
+
+    /**
+     * Runs one tiny 32x32 pass in background after load so OpenCL/CPU shaders and KV buffers
+     * compile before the user asks their first spoken question.
+     */
+    suspend fun warmupInBackground() = withContext(Dispatchers.Default) {
+        mutex.withLock {
+            val eng = engine ?: return@withLock
+            val bmp = Bitmap.createBitmap(32, 32, Bitmap.Config.ARGB_8888)
+            val tinyJpeg = try {
+                bmp.eraseColor(0xFF444444.toInt())
+                ByteArrayOutputStream().use { out ->
+                    bmp.compress(Bitmap.CompressFormat.JPEG, 70, out)
+                    out.toByteArray()
+                }
+            } finally {
+                bmp.recycle()
+            }
+            val convConfig = ConversationConfig(
+                systemInstruction = Contents.of("Reply OK."),
+                samplerConfig = SamplerConfig(topK = 8, topP = 0.8, temperature = 0.1),
+                extraContext = mapOf("enable_thinking" to false),
+            )
+            runCatching {
+                eng.createConversation(convConfig).use { conv ->
+                    conv.sendMessage(
+                        Message.of(
+                            Content.ImageBytes(tinyJpeg),
+                            Content.Text("OK?"),
+                        ),
+                    )
+                }
+            }
         }
     }
 
@@ -196,13 +236,20 @@ class Gemma4LiteRtEngine(private val context: Context) {
         jpegBytes: ByteArray,
         question: String,
         ocrContext: String = "",
+        conciseObject: Boolean = false,
     ): String =
         withContext(Dispatchers.Default) {
             mutex.withLock {
                 val eng = engine ?: return@withContext "Model is not loaded."
+                val sysPrompt = if (conciseObject) FAST_OBJECT_SYSTEM_PROMPT else VISION_QA_SYSTEM_PROMPT
+                val sampler = if (conciseObject) {
+                    SamplerConfig(topK = 16, topP = 0.8, temperature = 0.15)
+                } else {
+                    SamplerConfig(topK = 24, topP = 0.85, temperature = 0.25)
+                }
                 val convConfig = ConversationConfig(
-                    systemInstruction = Contents.of(VISION_QA_SYSTEM_PROMPT),
-                    samplerConfig = SamplerConfig(topK = 24, topP = 0.85, temperature = 0.25),
+                    systemInstruction = Contents.of(sysPrompt),
+                    samplerConfig = sampler,
                     extraContext = mapOf("enable_thinking" to false),
                 )
                 eng.createConversation(convConfig).use { conv ->
