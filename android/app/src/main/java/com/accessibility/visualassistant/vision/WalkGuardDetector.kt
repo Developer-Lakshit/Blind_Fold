@@ -31,6 +31,7 @@ enum class ObstacleProximity(val level: Int, val spokenSuffix: String) {
 data class DetectedObstacle(
     val label: String,
     val rawLabel: String,
+    val isMovingObject: Boolean,
     val score: Float,
     val direction: ObstacleDirection,
     val proximity: ObstacleProximity,
@@ -44,6 +45,7 @@ data class WalkGuardDetectionResult(
     val backendLabel: String,
     val latencyMs: Long,
     val primaryObstacle: DetectedObstacle?,
+    val isMovingHighlight: Boolean,
     val guidedDirection: PathGuidanceDirection,
     val pathGuideLabel: String,
     val announcement: String?,
@@ -185,9 +187,11 @@ class WalkGuardDetector(private val context: Context) {
             val score = category.score()
             if (rawLabel.isEmpty() || score < MIN_SCORE) continue
 
-            // Filter out noisy COCO classes (e.g. toilet/skateboard/tv/book) to stop hallucinations
+            // Moving targets: Person, Animal, Motorcycle/Bicycle, Car/Bus/Truck/Train;
+            // Steady clutter: classified strictly as generic "Obstacle" and guided by clear path only.
             val tier = hazardTierFor(rawLabel) ?: continue
-            val minClassScore = if (tier == HazardTier.ACTIVE_HAZARD) 0.48f else 0.54f
+            val isMoving = tier == HazardTier.MOVING_OBJECT
+            val minClassScore = if (isMoving) 0.48f else 0.54f
             if (score < minClassScore) continue
 
             val box = detection.boundingBox()
@@ -228,15 +232,24 @@ class WalkGuardDetector(private val context: Context) {
 
             if (!shouldConsiderCandidate(tier, direction, proximity, areaRatio, score)) continue
 
-            val cleanLabel = normalizeLabel(rawLabel)
-            val (guidedAlert, pathSuggestion) = buildObjectPlusPathAlert(cleanLabel, direction, proximity, depth)
-            val shortSummary = formatShortSummary(cleanLabel, direction, proximity, score)
+            val cleanLabel = if (isMoving) normalizeMovingLabel(rawLabel) else "Obstacle"
+            val (guidedAlert, pathSuggestion) = buildObjectPlusPathAlert(
+                label = cleanLabel,
+                isMoving = isMoving,
+                direction = direction,
+                proximity = proximity,
+                depth = depth,
+            )
+            val shortSummary = if (isMoving) {
+                val pct = (score * 100f).toInt().coerceIn(0, 100)
+                val prox = if (proximity.spokenSuffix.isNotEmpty()) " (${proximity.spokenSuffix})" else ""
+                "⚠ MOVING: $cleanLabel ${direction.spokenPhrase}$prox • $pct% -> $pathSuggestion"
+            } else {
+                "Steady obstacle (${direction.spokenPhrase}) -> $pathSuggestion"
+            }
 
             val centerWeight = if (direction == ObstacleDirection.AHEAD) 1.7f else 1.0f
-            val tierWeight = when (tier) {
-                HazardTier.ACTIVE_HAZARD -> 1.6f
-                HazardTier.WALKWAY_OBSTACLE -> 1.25f
-            }
+            val tierWeight = if (isMoving) 1.85f else 1.0f
             val proximityWeight = when (proximity) {
                 ObstacleProximity.VERY_CLOSE -> 4.0f
                 ObstacleProximity.CLOSE -> 2.1f
@@ -247,14 +260,15 @@ class WalkGuardDetector(private val context: Context) {
             candidates.add(
                 DetectedObstacle(
                     label = cleanLabel,
-                    rawLabel = rawLabel,
+                    rawLabel = if (isMoving) rawLabel else "steady_obstacle",
+                    isMovingObject = isMoving,
                     score = score,
                     direction = direction,
                     proximity = proximity,
                     areaRatio = areaRatio,
                     priorityScore = priorityScore,
                     spokenAlert = guidedAlert,
-                    shortSummary = "$shortSummary -> $pathSuggestion",
+                    shortSummary = shortSummary,
                 ),
             )
         }
@@ -264,12 +278,18 @@ class WalkGuardDetector(private val context: Context) {
         val defaultGuideDir = depth?.pathDirection ?: PathGuidanceDirection.UNKNOWN
         val defaultGuideLabel = depth?.pathGuideLabel ?: "Scanning path"
 
-        // 1. Priority Dead End / Unlabeled Wall / Path Guidance when no closer confirmed COCO object dominates
-        if (depth != null && depth.kind != DepthHazardKind.NONE) {
+        // Prioritize confirmed moving object warnings in path over generic depth
+        val movingAheadUrgent = primary?.isMovingObject == true &&
+            primary.direction == ObstacleDirection.AHEAD &&
+            (primary.proximity != ObstacleProximity.FAR || primary.score >= 0.56f)
+
+        // 1. Dead End / Steady Path Guidance (when no highlighted moving object takes precedence)
+        if (!movingAheadUrgent && depth != null && depth.kind != DepthHazardKind.NONE) {
             val depthTakesPriority =
                 depth.kind == DepthHazardKind.DEAD_END_URGENT ||
                     (depth.kind == DepthHazardKind.DEAD_END && primary?.proximity != ObstacleProximity.VERY_CLOSE) ||
-                    primary == null
+                    primary == null ||
+                    !primary.isMovingObject
 
             if (depthTakesPriority && depth.spokenAlert != null) {
                 val depthProx = when {
@@ -283,36 +303,31 @@ class WalkGuardDetector(private val context: Context) {
                     null
                 } else {
                     DetectedObstacle(
-                        label = depth.spokenAlert,
+                        label = "Obstacle",
                         rawLabel = "depth_${depth.kind.name.lowercase(Locale.US)}",
+                        isMovingObject = false,
                         score = 1.0f,
                         direction = ObstacleDirection.AHEAD,
                         proximity = depthProx,
                         areaRatio = 1.0f,
-                        priorityScore = 100f,
+                        priorityScore = 50f,
                         spokenAlert = depth.spokenAlert,
                         shortSummary = depth.pathGuideLabel,
                     )
                 }
                 val depthKey = "DEPTH|${depth.kind.name}"
-                val spoken = if (depth.kind == DepthHazardKind.DEAD_END_URGENT &&
-                    primary != null && primary.direction == ObstacleDirection.AHEAD
-                ) {
-                    "${primary.label} ahead, dead end"
-                } else {
-                    depth.spokenAlert
-                }
                 val depthAnnouncement = if (shouldSpeak(depthKey, depthProx, nowMs)) {
                     lastSpoken[depthKey] = SpokenRecord(nowMs, depthProx.level)
                     lastAnyAnnouncementMs = nowMs
-                    spoken
+                    depth.spokenAlert
                 } else {
                     null
                 }
                 return WalkGuardDetectionResult(
                     backendLabel = backendLabel,
                     latencyMs = latencyMs,
-                    primaryObstacle = primary ?: syntheticObstacle,
+                    primaryObstacle = syntheticObstacle,
+                    isMovingHighlight = false,
                     guidedDirection = depth.pathDirection,
                     pathGuideLabel = depth.pathGuideLabel,
                     announcement = depthAnnouncement,
@@ -327,6 +342,7 @@ class WalkGuardDetector(private val context: Context) {
                 backendLabel = backendLabel,
                 latencyMs = latencyMs,
                 primaryObstacle = null,
+                isMovingHighlight = false,
                 guidedDirection = defaultGuideDir,
                 pathGuideLabel = defaultGuideLabel,
                 announcement = null,
@@ -345,7 +361,7 @@ class WalkGuardDetector(private val context: Context) {
         }
         pendingHits[hitKey] = TrackedHit(hitsNow, nowMs)
 
-        // Require 2-frame consistency (or very high confidence >= 0.68) to eliminate 1-frame hallucinations
+        // Require 2-frame consistency (or strong confidence >= 0.66) before speaking
         val confirmed = primary.score >= IMMEDIATE_SCORE || hitsNow >= 2
 
         val speakKey = "${primary.rawLabel}|${primary.direction.name}"
@@ -362,10 +378,12 @@ class WalkGuardDetector(private val context: Context) {
             backendLabel = backendLabel,
             latencyMs = latencyMs,
             primaryObstacle = primary,
+            isMovingHighlight = primary.isMovingObject && confirmed,
             guidedDirection = guideDir,
             pathGuideLabel = defaultGuideLabel,
             announcement = announcement,
-            shouldBuzzDouble = announcement != null && primary.proximity == ObstacleProximity.VERY_CLOSE,
+            shouldBuzzDouble = announcement != null &&
+                (primary.isMovingObject || primary.proximity == ObstacleProximity.VERY_CLOSE),
             obstaclesCount = candidates.size,
         )
     }
@@ -450,6 +468,7 @@ class WalkGuardDetector(private val context: Context) {
         primaryObstacle = DetectedObstacle(
             label = "Blocked",
             rawLabel = "camera_blocked",
+            isMovingObject = false,
             score = 1.0f,
             direction = ObstacleDirection.AHEAD,
             proximity = ObstacleProximity.FAR,
@@ -458,6 +477,7 @@ class WalkGuardDetector(private val context: Context) {
             spokenAlert = "",
             shortSummary = depth.pathGuideLabel,
         ),
+        isMovingHighlight = false,
         guidedDirection = PathGuidanceDirection.UNKNOWN,
         pathGuideLabel = depth.pathGuideLabel,
         announcement = null,
@@ -482,8 +502,8 @@ class WalkGuardDetector(private val context: Context) {
         score: Float,
     ): Boolean {
         return when (tier) {
-            HazardTier.ACTIVE_HAZARD -> areaRatio >= 0.015f && (proximity != ObstacleProximity.FAR || score >= 0.52f)
-            HazardTier.WALKWAY_OBSTACLE -> {
+            HazardTier.MOVING_OBJECT -> areaRatio >= 0.015f && (proximity != ObstacleProximity.FAR || score >= 0.52f)
+            HazardTier.STEADY_OBSTACLE -> {
                 if (direction == ObstacleDirection.AHEAD) {
                     proximity != ObstacleProximity.FAR || (areaRatio >= 0.025f && score >= 0.58f)
                 } else {
@@ -520,28 +540,27 @@ class WalkGuardDetector(private val context: Context) {
     }
 
     private enum class HazardTier {
-        ACTIVE_HAZARD,
-        WALKWAY_OBSTACLE,
+        MOVING_OBJECT,
+        STEADY_OBSTACLE,
     }
 
     /**
-     * Strict high-precision allow-list of real pedestrian obstacles; weird COCO classes
-     * (toilet, skateboard, surfboard, oven, tv, etc.) are excluded to avoid false misclassifications.
+     * Strict separation per navigation policy:
+     * - Moving targets (person, animal, motorcycle, bicycle, car/bus/truck) are named & highlighted.
+     * - Steady obstacles (furniture, poles, luggage, signs) are grouped as "Obstacle" -> path only.
      */
     private fun hazardTierFor(rawLabel: String): HazardTier? = when (rawLabel) {
-        "person", "car", "truck", "bus", "motorcycle", "bicycle", "train",
-        "dog", "fire hydrant", "stop sign", "traffic light", -> HazardTier.ACTIVE_HAZARD
+        "person", "dog", "cat", "horse", "cow", "sheep",
+        "motorcycle", "bicycle", "car", "bus", "truck", "train", -> HazardTier.MOVING_OBJECT
 
         "chair", "couch", "dining table", "bench", "potted plant",
-        "suitcase", "backpack", -> HazardTier.WALKWAY_OBSTACLE
+        "suitcase", "backpack", "fire hydrant", "stop sign", -> HazardTier.STEADY_OBSTACLE
 
         else -> null
     }
 
-    private fun normalizeLabel(rawLabel: String): String = when (rawLabel) {
-        "dining table" -> "Table"
-        "potted plant" -> "Plant"
-        "fire hydrant" -> "Hydrant"
+    private fun normalizeMovingLabel(rawLabel: String): String = when (rawLabel) {
+        "dog", "cat", "horse", "cow", "sheep" -> "Animal"
         else -> rawLabel.replaceFirstChar { it.titlecase(Locale.US) }
     }
 
@@ -566,6 +585,7 @@ class WalkGuardDetector(private val context: Context) {
 
     private fun buildObjectPlusPathAlert(
         label: String,
+        isMoving: Boolean,
         direction: ObstacleDirection,
         proximity: ObstacleProximity,
         depth: DepthHazardResult?,
@@ -575,45 +595,45 @@ class WalkGuardDetector(private val context: Context) {
         val centerScore = depth?.centerClearScore ?: 50
         val veryClose = proximity == ObstacleProximity.VERY_CLOSE
 
+        if (!isMoving) {
+            // Steady obstacle policy: speak ONLY the clear path to move
+            return when (direction) {
+                ObstacleDirection.AHEAD -> when {
+                    depth != null && leftScore + 8 < rightScore && leftScore <= 75 -> "Move left" to "Move left"
+                    depth != null && rightScore + 8 < leftScore && rightScore <= 75 -> "Move right" to "Move right"
+                    veryClose -> "Obstacle, stop" to "Stop"
+                    else -> "Path narrow, slow" to "Narrow / Slow"
+                }
+                ObstacleDirection.LEFT -> "Keep right" to "Keep right"
+                ObstacleDirection.RIGHT -> "Keep left" to "Keep left"
+            }
+        }
+
+        // Moving object policy: HIGHLIGHT warning naming person/animal/motorcycle/car + change path or stop
         return when (direction) {
             ObstacleDirection.AHEAD -> when {
-                depth != null && leftScore + 8 < rightScore && leftScore <= 75 -> {
-                    val spoken = if (veryClose) "$label close, go left" else "$label ahead, go left"
-                    spoken to "Go left"
-                }
-                depth != null && rightScore + 8 < leftScore && rightScore <= 75 -> {
-                    val spoken = if (veryClose) "$label close, go right" else "$label ahead, go right"
-                    spoken to "Go right"
-                }
-                veryClose -> "$label ahead, stop" to "Stop"
-                else -> "$label ahead, narrow" to "Slow / Narrow"
+                veryClose -> "Warning! Stop, $label ahead" to "STOP ($label)"
+                depth != null && leftScore + 8 < rightScore && leftScore <= 75 ->
+                    "Warning, $label ahead, move left" to "Move left"
+                depth != null && rightScore + 8 < leftScore && rightScore <= 75 ->
+                    "Warning, $label ahead, move right" to "Move right"
+                else -> "Warning, $label ahead, stop" to "Change path or stop"
             }
             ObstacleDirection.LEFT -> {
                 if (centerScore <= 64) {
-                    "$label on left, keep center" to "Keep center / right"
+                    "Warning, $label on left, keep right" to "Keep right"
                 } else {
-                    "$label on left, go right" to "Go right"
+                    "Warning, $label on left, move right" to "Move right"
                 }
             }
             ObstacleDirection.RIGHT -> {
                 if (centerScore <= 64) {
-                    "$label on right, keep center" to "Keep center / left"
+                    "Warning, $label on right, keep left" to "Keep left"
                 } else {
-                    "$label on right, go left" to "Go left"
+                    "Warning, $label on right, move left" to "Move left"
                 }
             }
         }
-    }
-
-    private fun formatShortSummary(
-        label: String,
-        direction: ObstacleDirection,
-        proximity: ObstacleProximity,
-        score: Float,
-    ): String {
-        val pct = (score * 100f).toInt().coerceIn(0, 100)
-        val prox = if (proximity.spokenSuffix.isNotEmpty()) " (${proximity.spokenSuffix})" else ""
-        return "$label ${direction.spokenPhrase}$prox • $pct%"
     }
 
     companion object {

@@ -431,7 +431,7 @@ class DepthHazardDetector(private val context: Context) {
                 kind = DepthHazardKind.DEAD_END_URGENT
                 pathDirection = PathGuidanceDirection.STOP_TURN_AROUND
                 spokenAlert = "Stop, dead end"
-                pathGuideLabel = "STOP: Dead end (L$l30 C$c50 R$r30)"
+                pathGuideLabel = "Steady obstacle: Dead end (Stop)"
                 urgent = true
                 wasBlockedRecently = true
                 consecutiveClearFrames = 0
@@ -439,8 +439,8 @@ class DepthHazardDetector(private val context: Context) {
             deadEndNow && consecutiveDeadEndFrames >= 2 -> {
                 kind = DepthHazardKind.DEAD_END
                 pathDirection = PathGuidanceDirection.STOP_TURN_AROUND
-                spokenAlert = "Dead end ahead, turn around"
-                pathGuideLabel = "Dead end: turn around (L$l30 C$c50 R$r30)"
+                spokenAlert = "Dead end, turn around"
+                pathGuideLabel = "Steady obstacle: Dead end (Turn around)"
                 urgent = true
                 wasBlockedRecently = true
                 consecutiveClearFrames = 0
@@ -449,15 +449,15 @@ class DepthHazardDetector(private val context: Context) {
                 if (l30 <= r30) {
                     kind = DepthHazardKind.BLOCKED_TURN_LEFT
                     pathDirection = PathGuidanceDirection.GO_LEFT
-                    spokenAlert = "Blocked ahead, go left"
-                    pathGuideLabel = "Go left (L$l30 vs C$c30 R$r30)"
+                    spokenAlert = "Move left"
+                    pathGuideLabel = "Steady obstacle • Path: Move left"
                 } else {
                     kind = DepthHazardKind.BLOCKED_TURN_RIGHT
                     pathDirection = PathGuidanceDirection.GO_RIGHT
-                    spokenAlert = "Blocked ahead, go right"
-                    pathGuideLabel = "Go right (L$l30 C$c30 vs R$r30)"
+                    spokenAlert = "Move right"
+                    pathGuideLabel = "Steady obstacle • Path: Move right"
                 }
-                urgent = c85 >= 110 || approachingFast
+                urgent = false
                 wasBlockedRecently = true
                 consecutiveClearFrames = 0
             }
@@ -471,12 +471,12 @@ class DepthHazardDetector(private val context: Context) {
                     PathGuidanceDirection.STOP_TURN_AROUND
                 }
                 spokenAlert = when (pathDirection) {
-                    PathGuidanceDirection.GO_LEFT -> "Obstacle ahead, go left"
-                    PathGuidanceDirection.GO_RIGHT -> "Obstacle ahead, go right"
-                    else -> "Obstacle ahead, very close"
+                    PathGuidanceDirection.GO_LEFT -> "Move left"
+                    PathGuidanceDirection.GO_RIGHT -> "Move right"
+                    else -> "Obstacle, stop"
                 }
-                pathGuideLabel = "Close obstacle ($c85) • ${directionText(pathDirection)}"
-                urgent = true
+                pathGuideLabel = "Steady obstacle • Path: ${directionText(pathDirection)}"
+                urgent = pathDirection == PathGuidanceDirection.STOP_TURN_AROUND
                 wasBlockedRecently = true
                 consecutiveClearFrames = 0
             }
@@ -490,12 +490,12 @@ class DepthHazardDetector(private val context: Context) {
                     PathGuidanceDirection.STOP_TURN_AROUND
                 }
                 spokenAlert = when (pathDirection) {
-                    PathGuidanceDirection.GO_LEFT -> "Path blocked, go left"
-                    PathGuidanceDirection.GO_RIGHT -> "Path blocked, go right"
-                    else -> "Obstacle ahead, close"
+                    PathGuidanceDirection.GO_LEFT -> "Move left"
+                    PathGuidanceDirection.GO_RIGHT -> "Move right"
+                    else -> "Path blocked, stop"
                 }
-                pathGuideLabel = "Path blocked (C$c50/$c85) • ${directionText(pathDirection)}"
-                urgent = approachingFast
+                pathGuideLabel = "Steady obstacle • Path: ${directionText(pathDirection)}"
+                urgent = pathDirection == PathGuidanceDirection.STOP_TURN_AROUND
                 wasBlockedRecently = true
                 consecutiveClearFrames = 0
             }
@@ -504,13 +504,13 @@ class DepthHazardDetector(private val context: Context) {
                     kind = DepthHazardKind.BEAR_RIGHT
                     pathDirection = PathGuidanceDirection.BEAR_RIGHT
                     spokenAlert = "Bear right"
-                    pathGuideLabel = "Bear right (L$l30 C$c30 R$r30)"
+                    pathGuideLabel = "Clear path: Bear right"
                     consecutiveClearFrames = 0
                 } else if (l30 <= r30 - 20 && r50 >= 62 && l30 <= 45) {
                     kind = DepthHazardKind.BEAR_LEFT
                     pathDirection = PathGuidanceDirection.BEAR_LEFT
                     spokenAlert = "Bear left"
-                    pathGuideLabel = "Bear left (L$l30 C$c30 R$r30)"
+                    pathGuideLabel = "Clear path: Bear left"
                     consecutiveClearFrames = 0
                 } else {
                     consecutiveClearFrames++
@@ -523,7 +523,7 @@ class DepthHazardDetector(private val context: Context) {
                         spokenAlert = null
                     }
                     pathDirection = PathGuidanceDirection.CLEAR_STRAIGHT
-                    pathGuideLabel = "Path clear straight (L$l30 C$c30 R$r30)"
+                    pathGuideLabel = "Clear path ahead"
                 }
                 urgent = false
             }
@@ -531,7 +531,7 @@ class DepthHazardDetector(private val context: Context) {
                 kind = DepthHazardKind.NONE
                 pathDirection = PathGuidanceDirection.CLEAR_STRAIGHT
                 spokenAlert = null
-                pathGuideLabel = "Path open (L$l30 C$c30 R$r30)"
+                pathGuideLabel = "Clear path ahead"
                 urgent = false
             }
         }

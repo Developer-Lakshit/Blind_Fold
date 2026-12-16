@@ -62,11 +62,13 @@ import com.accessibility.visualassistant.vision.WalkGuardFramePool
 import com.accessibility.visualassistant.vision.WideCameraSelector
 import com.accessibility.visualassistant.vlm.Gemma4LiteRtEngine
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.util.Locale
@@ -103,6 +105,14 @@ class MainActivity : AppCompatActivity(), ComponentCallbacks2 {
     private val walkGuardPrepExecutor = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "WalkGuardPrep").apply { isDaemon = true }
     }
+    private val gemmaBgExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "GemmaBgLoader").apply {
+            isDaemon = true
+            priority = Thread.MIN_PRIORITY
+        }
+    }
+    private val gemmaBgDispatcher = gemmaBgExecutor.asCoroutineDispatcher()
+    private var gemmaLoadJob: Job? = null
 
     private lateinit var voice: AndroidVoiceEngine
     private lateinit var gemma: Gemma4LiteRtEngine
@@ -115,7 +125,13 @@ class MainActivity : AppCompatActivity(), ComponentCallbacks2 {
     @Volatile
     private var isBusy = false
     @Volatile
-    private var isInitializingPipeline = false
+    private var isInitializingFast = false
+    @Volatile
+    private var isInitializingGemma = false
+    @Volatile
+    private var wasGemmaTrimmed = false
+    @Volatile
+    private var fastReady = false
     @Volatile
     private var permissionsGranted = false
 
@@ -179,8 +195,13 @@ class MainActivity : AppCompatActivity(), ComponentCallbacks2 {
 
     override fun onStart() {
         super.onStart()
-        if (permissionsGranted && !gemma.isLoaded && !isInitializingPipeline) {
-            initPipeline()
+        if (permissionsGranted) {
+            if (!fastReady && !isInitializingFast) {
+                initPipeline()
+            } else if (wasGemmaTrimmed && !gemma.isLoaded && !isInitializingGemma) {
+                wasGemmaTrimmed = false
+                startBackgroundGemmaLoad()
+            }
         }
         if (walkGuardEnabled) {
             walkGuardDetector.resetTracking()
@@ -211,10 +232,20 @@ class MainActivity : AppCompatActivity(), ComponentCallbacks2 {
     private fun startCamera() {
         val providerFuture = ProcessCameraProvider.getInstance(this)
         providerFuture.addListener({
-            val provider = providerFuture.get()
+            if (isFinishing || isDestroyed) return@addListener
+            val provider = runCatching { providerFuture.get() }.getOrNull() ?: run {
+                binding.statusText.text = "Camera provider unavailable."
+                return@addListener
+            }
             cameraProvider = provider
-            val extensionsFuture = ExtensionsManager.getInstanceAsync(this, provider)
+            val extensionsFuture = runCatching { ExtensionsManager.getInstanceAsync(this, provider) }.getOrNull()
+            if (extensionsFuture == null) {
+                extensionsManager = null
+                bindCameraForCurrentMode()
+                return@addListener
+            }
             extensionsFuture.addListener({
+                if (isFinishing || isDestroyed) return@addListener
                 extensionsManager = runCatching { extensionsFuture.get() }.getOrNull()
                 bindCameraForCurrentMode()
             }, ContextCompat.getMainExecutor(this))
@@ -222,6 +253,7 @@ class MainActivity : AppCompatActivity(), ComponentCallbacks2 {
     }
 
     private fun bindCameraForCurrentMode() {
+        if (isFinishing || isDestroyed) return
         val provider = cameraProvider ?: return
         // Use 4:3 full-sensor aspect ratio to span maximum camera area without 16:9 cropping
         val fullAreaSelector = ResolutionSelector.Builder()
@@ -275,20 +307,29 @@ class MainActivity : AppCompatActivity(), ComponentCallbacks2 {
         imageCapture = capture
         imageAnalysis = analysisUseCase
 
-        val bound = WideCameraSelector.bindForMode(
-            context = this,
-            lifecycleOwner = this,
-            provider = provider,
-            extensionsManager = extensionsManager,
-            preview = preview,
-            capture = capture,
-            mode = currentMode,
-            imageAnalysis = analysisUseCase,
-        )
+        val bound = runCatching {
+            WideCameraSelector.bindForMode(
+                context = this,
+                lifecycleOwner = this,
+                provider = provider,
+                extensionsManager = extensionsManager,
+                preview = preview,
+                capture = capture,
+                mode = currentMode,
+                imageAnalysis = analysisUseCase,
+            )
+        }.getOrElse { err ->
+            binding.statusText.text = "Camera bind error: ${err.message}"
+            return
+        }
         lensLabel = bound.lensLabel
         hasCaptureBound = bound.hasImageCapture
-        if (gemma.isLoaded && !walkGuardEnabled) {
-            binding.statusText.text = "Ready (${gemma.activeBackendName} | $lensLabel)"
+        if (!walkGuardEnabled && fastReady) {
+            binding.statusText.text = if (gemma.isLoaded) {
+                "Ready (${gemma.activeBackendName} | $lensLabel)"
+            } else {
+                "Walk Guard & OCR Ready ($lensLabel)"
+            }
         }
     }
 
@@ -398,11 +439,17 @@ class MainActivity : AppCompatActivity(), ComponentCallbacks2 {
         walkGuardDetector.resetTracking()
         depthHazardDetector.resetTracking()
         binding.root.keepScreenOn = false
+        resetAnswerBannerStyle()
         binding.walkGuardButton.text = "Walk Guard: OFF"
         binding.walkGuardButton.backgroundTintList = ColorStateList.valueOf(Color.parseColor("#37474F"))
         if (rebindCamera && wasStreaming) {
             bindCameraForCurrentMode()
         }
+    }
+
+    private fun resetAnswerBannerStyle() {
+        binding.answerText.setBackgroundColor(Color.parseColor("#CC000000"))
+        binding.answerText.setTextColor(Color.parseColor("#E0FFE0"))
     }
 
     private fun currentWalkGuardPaceMs(): Long {
@@ -476,33 +523,45 @@ class MainActivity : AppCompatActivity(), ComponentCallbacks2 {
                 val result = walkGuardDetector.fuseDetectionsOnExecutor(rawObj, depth = depthResult, nowMs = wallNow)
                 val obstacle = result.primaryObstacle
                 val announcement = result.announcement
+                val isMovingHighlight = result.isMovingHighlight
                 val engineTag = when {
                     depthResult != null && depthHazardDetector.isAvailable && walkGuardDetector.isAvailable ->
                         "${wallMs}ms (Obj ${result.latencyMs}ms || Depth ${depthResult.latencyMs}ms)"
                     depthResult != null -> "${depthResult.latencyMs}ms (${depthResult.backendLabel})"
                     else -> "${result.latencyMs}ms (${result.backendLabel})"
                 }
-                val objLine = obstacle?.shortSummary ?: "Object: Clear"
+                val objLine = when {
+                    isMovingHighlight && obstacle != null -> obstacle.shortSummary
+                    obstacle != null && !obstacle.isMovingObject -> "Steady obstacle"
+                    else -> "Path scanning"
+                }
                 val guideLine = "Path: ${result.pathGuideLabel}"
-                val combinedDisplay = "$objLine\n$guideLine"
+                val combinedDisplay = if (isMovingHighlight) objLine else "$objLine\n$guideLine"
 
                 if (announcement != null) {
-                    val isClearRecovery = depthResult?.kind == DepthHazardKind.PATH_CLEAR_RECOVERED && obstacle == null
-                    val urgent = !isClearRecovery && result.shouldBuzzDouble
-                    val interruptSpeech = !isClearRecovery &&
-                        (urgent || obstacle?.proximity == ObstacleProximity.CLOSE ||
-                            result.guidedDirection == PathGuidanceDirection.GO_LEFT ||
-                            result.guidedDirection == PathGuidanceDirection.GO_RIGHT)
+                    val isClearRecovery = depthResult?.kind == DepthHazardKind.PATH_CLEAR_RECOVERED && !isMovingHighlight
+                    val urgent = !isClearRecovery && (result.shouldBuzzDouble || isMovingHighlight)
+                    val interruptSpeech = isMovingHighlight || urgent ||
+                        result.guidedDirection == PathGuidanceDirection.GO_LEFT ||
+                        result.guidedDirection == PathGuidanceDirection.GO_RIGHT
                     val obstacleDir = obstacle?.direction ?: ObstacleDirection.AHEAD
                     runOnUiThread {
                         if (!walkGuardEnabled || isBusy) return@runOnUiThread
-                        if (isClearRecovery) {
+                        if (isMovingHighlight) {
+                            binding.answerText.setBackgroundColor(Color.parseColor("#B71C1C"))
+                            binding.answerText.setTextColor(Color.WHITE)
+                            binding.statusText.text = "⚠ MOVING OBJECT ($lensLabel) | $engineTag"
+                            playUrgentRadarChirp()
+                            vibrateGuidedCue(result.guidedDirection, obstacleDir, urgent = true)
+                        } else if (isClearRecovery) {
+                            resetAnswerBannerStyle()
                             vibratePattern(longArrayOf(0, 35))
                             binding.statusText.text = "CLEAR ($lensLabel) | $engineTag"
                         } else {
+                            resetAnswerBannerStyle()
                             if (urgent) playUrgentRadarChirp()
                             vibrateGuidedCue(result.guidedDirection, obstacleDir, urgent)
-                            binding.statusText.text = "GUIDE ($lensLabel) | $engineTag"
+                            binding.statusText.text = "PATH GUIDE ($lensLabel) | $engineTag"
                         }
                         binding.answerText.text = combinedDisplay
                         binding.metricsText.text = formatMemoryLine()
@@ -513,8 +572,18 @@ class MainActivity : AppCompatActivity(), ComponentCallbacks2 {
                 } else {
                     runOnUiThread {
                         if (!walkGuardEnabled || isBusy) return@runOnUiThread
-                        binding.statusText.text = "Walk Guard ($lensLabel) | $engineTag"
+                        binding.statusText.text = if (isMovingHighlight) {
+                            "⚠ MOVING OBJECT ($lensLabel) | $engineTag"
+                        } else {
+                            "Walk Guard ($lensLabel) | $engineTag"
+                        }
                         if (wallNow > holdGemmaAnswerUntilMs) {
+                            if (isMovingHighlight) {
+                                binding.answerText.setBackgroundColor(Color.parseColor("#B71C1C"))
+                                binding.answerText.setTextColor(Color.WHITE)
+                            } else {
+                                resetAnswerBannerStyle()
+                            }
                             binding.answerText.text = combinedDisplay
                         }
                         if (wallNow - walkGuardLastMetricsMs >= 2000L) {
@@ -568,7 +637,7 @@ class MainActivity : AppCompatActivity(), ComponentCallbacks2 {
         }
     }
 
-    private fun initPipeline() {
+    private fun resolveGemmaModelFile(): File {
         val internalModels = File(filesDir, "models")
         val externalModels = File(getExternalFilesDir(null), "models").apply { mkdirs() }
         val modelsDir = if (File(internalModels, Gemma4LiteRtEngine.MODEL_FILENAME).exists()) {
@@ -576,43 +645,76 @@ class MainActivity : AppCompatActivity(), ComponentCallbacks2 {
         } else {
             externalModels
         }
-        val modelFile = File(modelsDir, Gemma4LiteRtEngine.MODEL_FILENAME)
+        return File(modelsDir, Gemma4LiteRtEngine.MODEL_FILENAME)
+    }
 
+    private fun initPipeline() {
+        if (isInitializingFast) return
         lifecycleScope.launch {
-            if (isInitializingPipeline) return@launch
-            isInitializingPipeline = true
+            isInitializingFast = true
             try {
-                binding.statusText.text = "Initializing TTS + Walk Guard + Gemma 4..."
-                val ttsOk = voice.initTts()
-                val depthOk = depthHazardDetector.init()
-                val vlmOk = if (modelFile.exists()) {
-                    gemma.initialize(modelFile.absolutePath)
-                } else {
-                    false
-                }
-                val walkGuardOk = walkGuardDetector.init()
+                binding.statusText.text = "Starting Voice + Walk Guard..."
+                // Phase 1: Lightweight TTS + Depth + Moving-Object detectors load off UI thread (< 0.4s)
+                val ttsDeferred = async { runCatching { voice.initTts() }.getOrDefault(false) }
+                val depthOk = runCatching { depthHazardDetector.init() }.getOrDefault(false)
+                val walkGuardOk = runCatching { walkGuardDetector.init() }.getOrDefault(false)
+                val ttsOk = ttsDeferred.await()
+                fastReady = ttsOk || walkGuardOk || depthOk
 
-                if (ttsOk && vlmOk) {
-                    startForegroundService(Intent(this@MainActivity, AssistantForegroundService::class.java))
+                binding.askButton.isEnabled = true
+                binding.walkGuardButton.isEnabled = true
+                binding.metricsText.text = formatMemoryLine()
+
+                if (!isFinishing && !isDestroyed) {
+                    runCatching {
+                        ContextCompat.startForegroundService(
+                            this@MainActivity,
+                            Intent(this@MainActivity, AssistantForegroundService::class.java),
+                        )
+                    }
+                }
+
+                val modelFile = resolveGemmaModelFile()
+                if (!modelFile.exists()) {
+                    binding.statusText.text =
+                        "Walk Guard & OCR Ready ($lensLabel) | Missing ${Gemma4LiteRtEngine.MODEL_FILENAME}"
+                } else {
+                    binding.statusText.text =
+                        "Walk Guard & OCR Ready ($lensLabel) | Loading Gemma 4 in background..."
+                    // Phase 2: Heavy Gemma 4 E2B initializes cleanly in background without blocking the UI
+                    startBackgroundGemmaLoad()
+                }
+            } finally {
+                isInitializingFast = false
+            }
+        }
+    }
+
+    private fun startBackgroundGemmaLoad() {
+        val modelFile = resolveGemmaModelFile()
+        if (!modelFile.exists() || gemma.isLoaded || isInitializingGemma) return
+        gemmaLoadJob?.cancel()
+        gemmaLoadJob = lifecycleScope.launch {
+            isInitializingGemma = true
+            try {
+                // Allow CameraX preview & initial UI allocation to settle first
+                delay(550L)
+                val vlmOk = withContext(gemmaBgDispatcher) {
+                    runCatching { gemma.initialize(modelFile.absolutePath) }.getOrDefault(false)
+                }
+                if (isFinishing || isDestroyed) return@launch
+                if (vlmOk && !walkGuardEnabled && !isBusy) {
                     val wgTag = when {
-                        walkGuardOk && depthOk -> "Obj+Depth"
-                        walkGuardOk -> walkGuardDetector.backendLabel
-                        depthOk -> depthHazardDetector.backendLabel
-                        else -> "Vision Fallback"
+                        walkGuardDetector.isAvailable && depthHazardDetector.isAvailable -> "Obj+Depth"
+                        walkGuardDetector.isAvailable -> walkGuardDetector.backendLabel
+                        depthHazardDetector.isAvailable -> depthHazardDetector.backendLabel
+                        else -> "Vision"
                     }
                     binding.statusText.text = "Ready (${gemma.activeBackendName} | $lensLabel | WG: $wgTag)"
                     binding.metricsText.text = formatMemoryLine()
-                    binding.askButton.isEnabled = true
-                } else if (!modelFile.exists()) {
-                    binding.statusText.text =
-                        "Missing ${Gemma4LiteRtEngine.MODEL_FILENAME} in:\n${modelsDir.absolutePath}\n" +
-                            "See android/README.md to push Gemma 4 E2B (.litertlm)."
-                } else {
-                    binding.statusText.text =
-                        "Init failed (tts=$ttsOk, gemma=$vlmOk, wg=$walkGuardOk, depth=$depthOk)"
                 }
             } finally {
-                isInitializingPipeline = false
+                isInitializingGemma = false
             }
         }
     }
@@ -718,6 +820,15 @@ class MainActivity : AppCompatActivity(), ComponentCallbacks2 {
                             answerText = simpleAnswer
                             bitmap.recycle()
                             bitmap = null
+                        } else if (!gemma.isLoaded) {
+                            routeLabel = "OCR Fallback (Gemma loading)"
+                            bitmap.recycle()
+                            bitmap = null
+                            answerText = if (isInitializingGemma) {
+                                "Vision model is still loading in background. Detected text: ${ocrResult.fullText.take(120)}"
+                            } else {
+                                "Detected text: ${ocrResult.fullText.take(120)}"
+                            }
                         } else if (subIntent == TextSubIntent.EXPIRY_DATE) {
                             val zoomJpeg = ocrResult.labelZoomJpeg
                             val needThink = ocrResult.dateSummary.allDates.isEmpty()
@@ -784,6 +895,15 @@ class MainActivity : AppCompatActivity(), ComponentCallbacks2 {
                         bitmap.recycle()
                         bitmap = null
                         answerText = "I cannot read any date or price text clearly from this angle. Please hold the item slightly closer or tilt it to reduce glare."
+                    } else if (!gemma.isLoaded) {
+                        routeLabel = "Loading Background Model"
+                        bitmap.recycle()
+                        bitmap = null
+                        answerText = if (isInitializingGemma) {
+                            "Vision model is still loading in the background. Please try again in a few seconds."
+                        } else {
+                            "Vision model is not loaded. Walk Guard and date OCR are still ready."
+                        }
                     } else {
                         val jpegBytes = FrameProcessor.preprocessToJpeg(bitmap, FrameMode.READ_TEXT)
                         bitmap.recycle()
@@ -792,6 +912,15 @@ class MainActivity : AppCompatActivity(), ComponentCallbacks2 {
                         val llmStart = SystemClock.elapsedRealtime()
                         answerText = gemma.inferVisionQa(jpegBytes, question)
                         llmMs = SystemClock.elapsedRealtime() - llmStart
+                    }
+                } else if (!gemma.isLoaded) {
+                    routeLabel = "Loading Background Model"
+                    bitmap.recycle()
+                    bitmap = null
+                    answerText = if (isInitializingGemma) {
+                        "Vision model is still loading in the background. You can turn on Walk Guard for live path guidance."
+                    } else {
+                        "Vision model is not loaded. Turn on Walk Guard for live path and moving object alerts."
                     }
                 } else {
                     // NAVIGATE mode: skip OCR, send wide-angle frame directly
@@ -813,6 +942,7 @@ class MainActivity : AppCompatActivity(), ComponentCallbacks2 {
 
                 val timeToRespondMs = SystemClock.elapsedRealtime() - responseStart
                 holdGemmaAnswerUntilMs = SystemClock.elapsedRealtime() + 5000L
+                resetAnswerBannerStyle()
                 binding.answerText.text = "Q: $question\nA: $answerText"
                 binding.statusText.text = "Speaking..."
                 val ttsStart = SystemClock.elapsedRealtime()
@@ -999,18 +1129,20 @@ class MainActivity : AppCompatActivity(), ComponentCallbacks2 {
         super.onTrimMemory(level)
         if (level >= TRIM_MEMORY_COMPLETE || (level >= TRIM_MEMORY_BACKGROUND && !walkGuardEnabled)) {
             stopWalkGuard(rebindCamera = false)
-            binding.askButton.isEnabled = false
+            wasGemmaTrimmed = true
             lifecycleScope.launch { gemma.release() }
         }
     }
 
     override fun onDestroy() {
         super.onDestroy()
+        gemmaLoadJob?.cancel()
         stopWalkGuard(rebindCamera = false)
         if (!walkGuardPrepExecutor.isShutdown) {
             runCatching { walkGuardPrepExecutor.execute { walkGuardFramePool.release() } }
             walkGuardPrepExecutor.shutdown()
         }
+        gemmaBgExecutor.shutdown()
         depthHazardDetector.shutdownExecutor()
         walkGuardDetector.shutdownExecutor()
         runCatching { toneGenerator?.release() }

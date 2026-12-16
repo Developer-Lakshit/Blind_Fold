@@ -5,12 +5,13 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.Service
 import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
 
 /**
- * Keeps camera/microphone/native VLM session alive while assistant mode is active,
- * preventing Android LMK from killing SmolVLM2-2.2B on 6-8 GB devices.
+ * Keeps camera and local AI sessions alive while active without triggering
+ * Android 14+ missing/microphone foreground service restrictions on launch.
  */
 class AssistantForegroundService : Service() {
 
@@ -24,10 +25,22 @@ class AssistantForegroundService : Service() {
         createChannel()
         val notification = Notification.Builder(this, CHANNEL_ID)
             .setContentTitle("Offline Visual Assistant")
-            .setContentText("Gemma 4 E2B + ML Kit ready offline")
+            .setContentText("Walk Guard & offline assistant active")
             .setSmallIcon(android.R.drawable.ic_menu_camera)
             .build()
-        startForeground(NOTIFICATION_ID, notification)
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(
+                    NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA,
+                )
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
+        }.onFailure {
+            stopSelf()
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int = START_STICKY

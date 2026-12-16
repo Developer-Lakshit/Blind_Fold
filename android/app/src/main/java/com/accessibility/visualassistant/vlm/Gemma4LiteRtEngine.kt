@@ -1,8 +1,6 @@
 package com.accessibility.visualassistant.vlm
 
 import android.content.Context
-import android.graphics.Bitmap
-import android.graphics.Color
 import com.google.ai.edge.litertlm.Backend
 import com.google.ai.edge.litertlm.Content
 import com.google.ai.edge.litertlm.Contents
@@ -18,7 +16,6 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
-import java.io.ByteArrayOutputStream
 
 data class NavigationResult(
     val hazard: Boolean,
@@ -44,7 +41,7 @@ class Gemma4LiteRtEngine(private val context: Context) {
 
     companion object {
         const val MODEL_FILENAME = "gemma-4-E2B-it.litertlm"
-        const val MAX_NUM_TOKENS = 4096
+        const val MAX_NUM_TOKENS = 2048
         const val RETRY_VISION_SENTINEL = "RETRY_VISION"
 
         private const val TEXT_SYSTEM_PROMPT =
@@ -79,9 +76,9 @@ class Gemma4LiteRtEngine(private val context: Context) {
             releaseLocked()
 
             val candidates = listOf(
-                Triple("GPU+GPU", Backend.GPU(), Backend.GPU()),
                 Triple("GPU_TXT+CPU_VIS", Backend.GPU(), Backend.CPU(numOfThreads = 4)),
                 Triple("CPU-4T", Backend.CPU(numOfThreads = 4), Backend.CPU(numOfThreads = 4)),
+                Triple("GPU+GPU", Backend.GPU(), Backend.GPU()),
             )
 
             for ((label, textBackend, visionBackend) in candidates) {
@@ -91,7 +88,6 @@ class Gemma4LiteRtEngine(private val context: Context) {
                     engine = cand
                     activeBackendName = if (useMtp) "$label+MTP" else label
                     isLoaded = true
-                    warmupLocked(cand)
                     return@withContext true
                 }
             }
@@ -124,30 +120,6 @@ class Gemma4LiteRtEngine(private val context: Context) {
             Engine(config).also { it.initialize() }
         } catch (_: Throwable) {
             null
-        }
-    }
-
-    private fun warmupLocked(eng: Engine) {
-        try {
-            // Warm up both text decoder and vision encoder weights/kernels in RAM up front
-            val dummyBmp = Bitmap.createBitmap(64, 64, Bitmap.Config.ARGB_8888).apply {
-                eraseColor(Color.DKGRAY)
-            }
-            val dummyJpeg = ByteArrayOutputStream().use { out ->
-                dummyBmp.compress(Bitmap.CompressFormat.JPEG, 80, out)
-                dummyBmp.recycle()
-                out.toByteArray()
-            }
-            val cfg = ConversationConfig(
-                samplerConfig = SamplerConfig(topK = 1, topP = 1.0, temperature = 0.0),
-                extraContext = mapOf("enable_thinking" to false),
-            )
-            eng.createConversation(cfg).use { conv ->
-                conv.sendMessage(
-                    Message.of(Content.ImageBytes(dummyJpeg), Content.Text("Reply OK.")),
-                )
-            }
-        } catch (_: Throwable) {
         }
     }
 
